@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+# ArcGIS 10.8 / Python 2.7
+# Point Generalization: points having the same attribute value
+# and falling within the specified distance are represented by one point.
+
+import arcpy
+import os
+import math
+
+class Toolbox(object):
+    def __init__(self):
+        self.label = "Village Generalization"
+        self.alias = "village_generalization"
+        self.tools = [GeneralizeVillages]
+
+
+class GeneralizeVillages(object):
+    def __init__(self):
+        self.label = "Generalize Villages"
+        self.description = "Merge nearby points with the same attribute into one representative point."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        p0 = arcpy.Parameter(
+            displayName="Input Point Layer",
+            name="input_points",
+            datatype="GPFeatureLayer",
+            parameterType="Required",
+            direction="Input")
+        p0.filter.list = ["Point"]
+
+        p1 = arcpy.Parameter(
+            displayName="Attribute Field",
+            name="attribute_field",
+            datatype="Field",
+            parameterType="Required",
+            direction="Input")
+        p1.parameterDependencies = [p0.name]
+
+        p2 = arcpy.Parameter(
+            displayName="Distance / Tolerance",
+            name="distance",
+            datatype="GPLinearUnit",
+            parameterType="Required",
+            direction="Input")
+        p2.value = "10 Meters"
+
+        p3 = arcpy.Parameter(
+            displayName="Output Generalized Villages",
+            name="output_points",
+            datatype="DEFeatureClass",
+            parameterType="Required",
+            direction="Output")
+        p3.schema.clone = False
+
+        return [p0, p1, p2, p3]
+
+    def isLicensed(self):
+        return True
+
+    def updateParameters(self, parameters):
+        return
+
+    def updateMessages(self, parameters):
+        return
+
+    def execute(self, parameters, messages):
+
+        input_points = parameters[0].valueAsText
+        field = parameters[1].valueAsText
+        distance_text = parameters[2].valueAsText
+        output = parameters[3].valueAsText
+
+        # Convert the entered linear unit to the layer's coordinate system units.
+        desc = arcpy.Describe(input_points)
+        sr = desc.spatialReference
+
+        # Get distance in the coordinate system's units using a temporary
+        # point geometry conversion. For best results, use a projected layer
+        # (e.g. meters) rather than geographic degrees.
+        try:
+            distance_value = float(distance_text.split()[0])
+        except:
+            raise arcpy.ExecuteError(
+                "Enter distance like: 10 Meters or 20 Meters.")
+
+        # Read all points.
+        records = []
+        with arcpy.da.SearchCursor(input_points, ["SHAPE@", field]) as cursor:
+            for geom, value in cursor:
+                if geom is not None and not geom.isEmpty:
+                    records.append((geom, value))
+
+        if len(records) == 0:
+            raise arcpy.ExecuteError("Input layer contains no valid points.")
+
+        # Create output.
+        out_folder = os.path.dirname(output)
+        out_name = os.path.basename(output)
+
+        if arcpy.Exists(output):
+            arcpy.Delete_management(output)
+
+        arcpy.CreateFeatureclass_management(
+            out_folder, out_name, "POINT", "", "DISABLED", "DISABLED", sr)
+
+        # Preserve the grouping attribute.
+        field_obj = arcpy.ListFields(input_points, field)[0]
+        if field_obj.type in ["String", "Guid"]:
+            arcpy.AddField_management(output, field, "TEXT",
+                                      field_obj.precision,
+                                      field_obj.scale,
+                                      field_obj.length)
+        elif field_obj.type in ["Integer", "SmallInteger"]:
+            arcpy.AddField_management(output, field, "LONG")
+        elif field_obj.type in ["Double", "Single"]:
+            arcpy.AddField_management(output, field, "DOUBLE")
+        else:
+            arcpy.AddField_management(output, field, "TEXT", field_length=100)
+
+        # Add count so you can verify how many original points were generalized.
+        arcpy.AddField_management(output, "POINT_COUNT", "LONG")
+
+        # Greedy grouping:
+        # take an unprocessed point as the seed; collect unprocessed points
+        # with the same attribute within the tolerance of that seed.
+        used = [False] * len(records)
+        output_rows = []
+
+        for i in range(len(records)):
+            if used[i]:
+                continue
+
+            seed_geom, seed_value = records[i]
+            group = [i]
+            used[i] = True
+
+            for j in range(i + 1, len(records)):
+                if used[j]:
+                    continue
+
+                geom_j, value_j = records[j]
+
+                # Same attribute.
+                if value_j != seed_value:
+                    continue
+
+                try:
+                    d = seed_geom.distanceTo(geom_j)
+                except:
+                    continue
+
+                if d <= distance_value:
+                    group.append(j)
+                    used[j] = True
+
+            # Representative point = average X/Y of grouped points.
+            xs = []
+            ys = []
+            for idx in group:
+                p = records[idx][0].firstPoint
+                xs.append(p.X)
+                ys.append(p.Y)
+
+            mean_x = sum(xs) / float(len(xs))
+            mean_y = sum(ys) / float(len(ys))
+            out_point = arcpy.Point(mean_x, mean_y)
+
+            output_rows.append((out_point, seed_value, len(group)))
+
+        with arcpy.da.InsertCursor(output, ["SHAPE@", field, "POINT_COUNT"]) as icur:
+            for point, value, count in output_rows:
+                icur.insertRow([point, value, count])
+
+        messages.addMessage(
+            "Input points: {0}".format(len(records)))
+        messages.addMessage(
+            "Generalized output points: {0}".format(len(output_rows)))
+        messages.addMessage(
+            "Attribute field: {0}".format(field))
+        messages.addMessage(
+            "Tolerance: {0}".format(distance_text))
+
+        return
