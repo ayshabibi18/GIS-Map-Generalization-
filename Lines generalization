@@ -1,0 +1,60 @@
+# -*- coding: utf-8 -*-
+"""
+Line_Generalization_ArcMap_10_8.pyt
+-------------------------------------
+Standalone Python Toolbox for ArcGIS 10.8 - Line Generalization tool.
+Uses only core arcpy geometry.generalize() - works at ANY license level
+(no Advanced / Cartography extension required).
+
+INSTALL
+-------
+1. Delete/replace the old broken "Line_Generalization_ArcMap_10_8 (1).pyt"
+   in ArcCatalog (the one showing a red/broken icon).
+2. Save THIS file as Line_Generalization_ArcMap_10_8.pyt in the same
+   "map generlization" folder.
+3. In ArcCatalog, right-click the folder -> Refresh.
+4. You should see toolbox "Line Generalization Toolbox" ->
+   tool "Line Generalization - Simplify Vertices", with 3 parameters,
+   same style as your working Point Generalization tool.
+"""
+
+import os
+import arcpy
+
+
+class Toolbox(object):
+    def __init__(self):
+        self.label = "Line Generalization Toolbox"
+        self.alias = "linegen"
+        self.tools = [LineGeneralization]
+
+
+class LineGeneralization(object):
+    def __init__(self):
+        self.label = "Line Generalization - Simplify Vertices"
+        self.description = (
+            "Simplifies line features by removing extra vertices "
+            "(Douglas-Peucker algorithm) using arcpy's core "
+            "geometry.generalize() method. Does NOT require the "
+            "Advanced license or Cartography tools."
+        )
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        in_features = arcpy.Parameter(
+            displayName="Input Line Features",
+            name="in_features",
+            datatype="GPFeatureLayer",
+            parameterType="Required",
+            direction="Input")
+        in_features.filter.list = ["Polyline"]
+
+        out_features = arcpy.Parameter(
+            displayName="Output Feature Class",
+            name="out_features",
+            datatype="DEFeatureClass",
+            parameterType="Required",
+            direction="Output")
+
+        tolerance = arcpy.Parameter(
+            displayName="Simplification Tolerance",
