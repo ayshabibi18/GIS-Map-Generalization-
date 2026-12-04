@@ -1,0 +1,366 @@
+-*- coding: utf-8 -*-
+
+"""
+Polygon Generalization - ArcGIS 10.8
+Python 2.7
+
+Purpose:
+Simplifies polygon boundaries using a user-defined linear tolerance.
+
+Works with:
+- Geographic coordinates (Decimal Degrees)
+- Projected coordinates
+
+Each geometry is temporarily projected to the WGS 84 UTM zone at the
+centre of the data, so that the tolerance is applied in meters.
+"""
+
+import os
+
+import arcpy
+
+
+# Linear unit name -> meters
+UNIT_TO_METERS = {
+    "millimeters": 0.001,
+    "centimeters": 0.01,
+    "decimeters": 0.1,
+    "meters": 1.0,
+    "kilometers": 1000.0,
+    "inches": 0.0254,
+    "feet": 0.3048,
+    "yards": 0.9144,
+    "miles": 1609.344,
+    "nauticalmiles": 1852.0,
+}
+
+
+def tolerance_in_meters(text):
+    """Converts a GPLinearUnit string such as '1 Kilometers' to meters."""
+
+    parts = text.split()
+
+    if len(parts) != 2:
+        raise ValueError("Enter a value and a unit, for example 100 Meters.")
+
+    value = float(parts[0].replace(",", "."))
+    unit = parts[1].lower()
+
+    if unit not in UNIT_TO_METERS:
+        raise ValueError(
+            "Use a linear unit such as Meters, Kilometers or Feet."
+        )
+
+    if value <= 0:
+        raise ValueError("Tolerance must be greater than 0.")
+
+    return value * UNIT_TO_METERS[unit]
+
+
+def get_utm_spatial_reference(extent, source_sr):
+    """Returns the WGS 84 UTM zone at the centre of the extent."""
+
+    centre = arcpy.PointGeometry(
+        arcpy.Point(
+            (extent.XMin + extent.XMax) / 2.0,
+            (extent.YMin + extent.YMax) / 2.0
+        ),
+        source_sr
+    )
+
+    lonlat = centre.projectAs(arcpy.SpatialReference(4326)).firstPoint
+
+    zone = int((lonlat.X + 180.0) // 6.0) + 1
+    zone = max(1, min(zone, 60))
+
+    base_code = 32600 if lonlat.Y >= 0 else 32700
+
+    return arcpy.SpatialReference(base_code + zone)
+
+
+def same_dataset(path_a, path_b):
+
+    return (os.path.normcase(os.path.normpath(path_a)) ==
+            os.path.normcase(os.path.normpath(path_b)))
+
+
+class Toolbox(object):
+
+    def __init__(self):
+        self.label = "Map Generalization Tools"
+        self.alias = "mapgeneralization"
+        self.tools = [PolygonGeneralization]
+
+
+class PolygonGeneralization(object):
+
+    def __init__(self):
+
+        self.label = "Polygon Generalization"
+
+        self.description = (
+            "Simplifies polygon boundaries by removing "
+            "unnecessary vertices using a linear tolerance."
+        )
+
+        self.canRunInBackground = False
+
+    # =========================================================
+    # PARAMETERS
+    # =========================================================
+
+    def getParameterInfo(self):
+
+        input_polygon = arcpy.Parameter(
+            displayName="Input Polygon",
+            name="input_polygon",
+            datatype="GPFeatureLayer",
+            parameterType="Required",
+            direction="Input"
+        )
+
+        input_polygon.filter.list = ["Polygon"]
+
+        tolerance = arcpy.Parameter(
+            displayName="Generalization Tolerance",
+            name="tolerance",
+            datatype="GPLinearUnit",
+            parameterType="Required",
+            direction="Input"
+        )
+
+        tolerance.value = "100 Meters"
+
+        output_polygon = arcpy.Parameter(
+            displayName="Output Polygon",
+            name="output_polygon",
+            datatype="DEFeatureClass",
+            parameterType="Required",
+            direction="Output"
+        )
+
+        return [input_polygon, tolerance, output_polygon]
+
+    def isLicensed(self):
+        return True
+
+    def updateParameters(self, parameters):
+        return
+
+    # =========================================================
+    # VALIDATION
+    # =========================================================
+
+    def updateMessages(self, parameters):
+
+        if parameters[1].valueAsText:
+
+            try:
+                tolerance_in_meters(parameters[1].valueAsText)
+
+            except ValueError as error:
+                parameters[1].setErrorMessage(str(error))
+
+        return
+
+    # =========================================================
+    # EXECUTE
+    # =========================================================
+
+    def execute(self, parameters, messages):
+
+        input_polygon = parameters[0].valueAsText
+        tolerance_text = parameters[1].valueAsText
+        output_polygon = parameters[2].valueAsText
+
+        try:
+
+            arcpy.AddMessage("========================================")
+            arcpy.AddMessage("CUSTOM POLYGON GENERALIZATION")
+            arcpy.AddMessage("========================================")
+
+            tolerance_m = tolerance_in_meters(tolerance_text)
+
+            arcpy.AddMessage(
+                "Tolerance: {0} meters".format(tolerance_m)
+            )
+
+            # -------------------------------------------------
+            # CHECK INPUT
+            # -------------------------------------------------
+
+            desc = arcpy.Describe(input_polygon)
+
+            if desc.shapeType != "Polygon":
+                arcpy.AddError("Input must be a Polygon feature layer.")
+                raise arcpy.ExecuteError
+
+            if desc.spatialReference.name == "Unknown":
+                arcpy.AddError(
+                    "Input has no coordinate system. "
+                    "Run Define Projection first."
+                )
+                raise arcpy.ExecuteError
+
+            input_count = int(
+                arcpy.GetCount_management(input_polygon).getOutput(0)
+            )
+
+            arcpy.AddMessage("Input Features: {0}".format(input_count))
+
+            if input_count == 0:
+                arcpy.AddError("Input polygon layer is empty.")
+                raise arcpy.ExecuteError
+
+            # Never delete or overwrite the input data
+            if same_dataset(desc.catalogPath, output_polygon):
+                arcpy.AddError(
+                    "Output must be different from the input dataset."
+                )
+                raise arcpy.ExecuteError
+
+            # -------------------------------------------------
+            # CREATE OUTPUT (copy of input)
+            # -------------------------------------------------
+
+            if arcpy.Exists(output_polygon):
+                arcpy.AddMessage("Deleting existing output...")
+                arcpy.Delete_management(output_polygon)
+
+            arcpy.AddMessage("Creating output feature class...")
+
+            arcpy.CopyFeatures_management(input_polygon, output_polygon)
+
+            # -------------------------------------------------
+            # COORDINATE SYSTEMS
+            # -------------------------------------------------
+
+            out_desc = arcpy.Describe(output_polygon)
+            output_sr = out_desc.spatialReference
+
+            processing_sr = get_utm_spatial_reference(
+                out_desc.extent, output_sr
+            )
+
+            transformations = arcpy.ListTransformations(
+                output_sr, processing_sr, out_desc.extent
+            )
+
+            transformation = (
+                transformations[0] if transformations else None
+            )
+
+            arcpy.AddMessage(
+                "Data Coordinate System: {0}".format(output_sr.name)
+            )
+
+            arcpy.AddMessage(
+                "Processing Coordinate System: {0}".format(
+                    processing_sr.name
+                )
+            )
+
+            if transformation:
+                arcpy.AddMessage(
+                    "Datum Transformation: {0}".format(transformation)
+                )
+
+            def reproject(geometry, target_sr):
+
+                if transformation:
+                    return geometry.projectAs(target_sr, transformation)
+
+                return geometry.projectAs(target_sr)
+
+            # -------------------------------------------------
+            # GENERALIZATION
+            # -------------------------------------------------
+
+            generalized = 0
+            unchanged = 0
+            failed = 0
+            vertices_before = 0
+            vertices_after = 0
+
+            with arcpy.da.UpdateCursor(
+                output_polygon, ["OID@", "SHAPE@"]
+            ) as cursor:
+
+                for oid, geometry in cursor:
+
+                    if geometry is None or geometry.pointCount == 0:
+                        arcpy.AddWarning(
+                            "Feature {0}: Empty geometry.".format(oid)
+                        )
+                        failed += 1
+                        continue
+
+                    old_count = geometry.pointCount
+                    new_count = old_count
+
+                    try:
+
+                        projected = reproject(geometry, processing_sr)
+
+                        simplified = projected.generalize(tolerance_m)
+
+                        if (simplified is None or
+                                simplified.pointCount < 4 or
+                                simplified.area <= 0):
+
+                            arcpy.AddWarning(
+                                "Feature {0}: Tolerance too large, "
+                                "original shape kept.".format(oid)
+                            )
+                            unchanged += 1
+
+                        elif simplified.pointCount >= projected.pointCount:
+
+                            unchanged += 1
+
+                        else:
+
+                            result = reproject(simplified, output_sr)
+
+                            cursor.updateRow([oid, result])
+
+                            new_count = result.pointCount
+                            generalized += 1
+
+                    except Exception as error:
+
+                        arcpy.AddWarning(
+                            "Feature {0}: {1}".format(oid, error)
+                        )
+                        failed += 1
+
+                    vertices_before += old_count
+                    vertices_after += new_count
+
+            # -------------------------------------------------
+            # SUMMARY
+            # -------------------------------------------------
+
+            arcpy.AddMessage("========================================")
+            arcpy.AddMessage("Generalized: {0}".format(generalized))
+            arcpy.AddMessage("Unchanged: {0}".format(unchanged))
+            arcpy.AddMessage("Failed: {0}".format(failed))
+            arcpy.AddMessage(
+                "Vertices: {0} -> {1}".format(
+                    vertices_before, vertices_after
+                )
+            )
+            arcpy.AddMessage("Output: {0}".format(output_polygon))
+            arcpy.AddMessage("========================================")
+
+        except arcpy.ExecuteError:
+
+            arcpy.AddError(arcpy.GetMessages(2))
+            raise
+
+        except Exception as error:
+
+            arcpy.AddError("Unexpected error: {0}".format(error))
+            raise
+
+        return
